@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_NAME=${0##*/}
+
+usage() {
+  cat <<EOF
+Usage:
+  $SCRIPT_NAME --message MESSAGE [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --help
+
+Flags:
+  -h, --help          Show this help.
+  --message MESSAGE  Commit message for a new refs/for/master change.
+  --change CHANGE    Gerrit change number to amend.
+  --patchset PATCHSET
+                     Gerrit patchset number. Valid only with --change.
+  --runner RUNNER    Runner executable. Defaults to codex.
+  --                 Pass the remaining arguments to the runner.
+EOF
+}
+
+usage_error() {
+  printf '%s: %s\n\n' "$SCRIPT_NAME" "$1" >&2
+  usage >&2
+  exit 2
+}
+
+die() {
+  printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+  exit 1
+}
+
+missing_dependency() {
+  printf '%s: missing dependency: %s\n' "$SCRIPT_NAME" "$1" >&2
+  exit 127
+}
+
+message=
+change=
+patchset=
+runner=codex
+gerrit_reviewer=1000001 # ts-klassen
+have_message=0
+have_change=0
+have_patchset=0
+have_runner=0
+runner_args=()
+
+while (($# > 0)); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --message)
+      ((have_message == 0)) || usage_error "duplicate --message"
+      (($# >= 2)) || usage_error "--message requires a value"
+      message=$2
+      [[ -n $message ]] || usage_error "empty --message"
+      have_message=1
+      shift 2
+      ;;
+    --change)
+      ((have_change == 0)) || usage_error "duplicate --change"
+      (($# >= 2)) || usage_error "--change requires a value"
+      change=$2
+      [[ $change =~ ^[0-9]+$ ]] || usage_error "nonnumeric --change"
+      have_change=1
+      shift 2
+      ;;
+    --patchset)
+      ((have_patchset == 0)) || usage_error "duplicate --patchset"
+      (($# >= 2)) || usage_error "--patchset requires a value"
+      patchset=$2
+      [[ $patchset =~ ^[0-9]+$ ]] || usage_error "nonnumeric --patchset"
+      have_patchset=1
+      shift 2
+      ;;
+    --runner)
+      ((have_runner == 0)) || usage_error "duplicate --runner"
+      (($# >= 2)) || usage_error "--runner requires a value"
+      runner=$2
+      [[ -n $runner ]] || usage_error "empty --runner"
+      have_runner=1
+      shift 2
+      ;;
+    --)
+      shift
+      runner_args=("$@")
+      break
+      ;;
+    --*=*)
+      usage_error "--flag=value syntax is unsupported"
+      ;;
+    -*)
+      usage_error "unknown flag: $1"
+      ;;
+    *)
+      usage_error "unexpected argument: $1"
+      ;;
+  esac
+done
+
+if ((have_message == have_change)); then
+  usage_error "exactly one of --message or --change is required"
+fi
+
+if ((have_patchset == 1 && have_change == 0)); then
+  usage_error "--patchset is valid only with --change"
+fi
+
+for dependency in git bwrap cp mktemp fuse-overlayfs fusermount3; do
+  command -v "$dependency" >/dev/null 2>&1 || missing_dependency "$dependency"
+done
+
+tmp_root=
+overlay_repo=
+upper_dir=
+work_dir=
+overlay_mounted=0
+
+cleanup() {
+  local status=$?
+
+  if ((overlay_mounted == 1)); then
+    fusermount3 -u "$overlay_repo" || printf '%s: warning: failed to unmount %s\n' "$SCRIPT_NAME" "$overlay_repo" >&2
+  fi
+
+  if [[ -n ${tmp_root:-} ]]; then
+    rm -rf -- "$tmp_root" || printf '%s: warning: failed to remove %s\n' "$SCRIPT_NAME" "$tmp_root" >&2
+  fi
+
+  exit "$status"
+}
+
+host_repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a Git worktree"
+host_repo=$(cd "$host_repo" && pwd -P) || die "failed to resolve repository path"
+
+if [[ -f $host_repo/.git ]]; then
+  die ".git is a file; worktree and submodule layouts are unsupported"
+fi
+
+if [[ ! -d $host_repo/.git || -L $host_repo/.git ]]; then
+  die ".git must be a directory in a normal clone"
+fi
+
+tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/gerrit-codex.XXXXXX") || die "failed to create temporary directory"
+trap cleanup EXIT
+
+overlay_repo=$tmp_root/repo
+upper_dir=$tmp_root/upper
+work_dir=$tmp_root/work
+
+mkdir -p "$overlay_repo" "$upper_dir" "$work_dir" || die "failed to create overlay directories"
+
+if ! fuse-overlayfs -o "lowerdir=$host_repo,upperdir=$upper_dir,workdir=$work_dir" "$overlay_repo"; then
+  die "failed to create repository overlay"
+fi
+overlay_mounted=1
+
+git_overlay() {
+  git -C "$overlay_repo" "$@"
+}
+
+run_git() {
+  git_overlay "$@" || die "git $* failed"
+}
+
+last_two_digits() {
+  local value=$1
+
+  if ((${#value} == 1)); then
+    printf '0%s' "$value"
+  else
+    printf '%s' "${value: -2}"
+  fi
+}
+
+normalize_uint() {
+  local value=$1
+
+  while ((${#value} > 1)) && [[ ${value:0:1} == 0 ]]; do
+    value=${value:1}
+  done
+
+  printf '%s' "$value"
+}
+
+uint_gt() {
+  local left
+  local right
+
+  left=$(normalize_uint "$1")
+  right=$(normalize_uint "$2")
+
+  if ((${#left} > ${#right})); then
+    return 0
+  fi
+
+  if ((${#left} < ${#right})); then
+    return 1
+  fi
+
+  [[ $left > $right ]]
+}
+
+checkout_fetch_head() {
+  run_git checkout -f FETCH_HEAD
+  run_git reset --hard FETCH_HEAD
+  run_git clean -fd
+}
+
+if ((have_message == 1)); then
+  run_git fetch origin master
+  checkout_fetch_head
+else
+  change_suffix=$(last_two_digits "$change")
+
+  if ((have_patchset == 1)); then
+    target_ref=refs/changes/$change_suffix/$change/$patchset
+  else
+    ref_pattern=refs/changes/$change_suffix/$change/'*'
+    remote_refs=$(git_overlay ls-remote origin "$ref_pattern") || die "git ls-remote failed"
+    max_patchset=
+    target_ref=
+
+    while IFS=$'\t' read -r _remote_sha remote_ref; do
+      [[ -n ${remote_ref:-} ]] || continue
+      candidate=${remote_ref##*/}
+      [[ $candidate =~ ^[0-9]+$ ]] || continue
+
+      if [[ -z $max_patchset ]] || uint_gt "$candidate" "$max_patchset"; then
+        max_patchset=$candidate
+        target_ref=$remote_ref
+      fi
+    done <<< "$remote_refs"
+
+    [[ -n $target_ref ]] || die "no numeric patchset refs found for change $change"
+  fi
+
+  run_git fetch origin "$target_ref"
+  checkout_fetch_head
+fi
+
+bwrap_ro_git() {
+  bwrap \
+    --dev-bind / / \
+    --bind "$overlay_repo" "$host_repo" \
+    --ro-bind "$overlay_repo/.git" "$host_repo/.git" \
+    --chdir "$host_repo" \
+    "$@"
+}
+
+if ! bwrap_ro_git -- true; then
+  die "bwrap could not create a read-only .git bind mount"
+fi
+
+set +e
+bwrap_ro_git --setenv GIT_OPTIONAL_LOCKS 0 -- "$runner" "${runner_args[@]}"
+runner_status=$?
+set -e
+
+if ((runner_status != 0)); then
+  exit "$runner_status"
+fi
+
+status_output=$(git_overlay status --porcelain) || die "git status failed"
+if [[ -z $status_output ]]; then
+  exit 0
+fi
+
+run_git add .
+
+if ((have_message == 1)); then
+  run_git commit -m "$message"
+else
+  run_git commit --amend --no-edit
+fi
+
+run_git push origin "HEAD:refs/for/master%r=$gerrit_reviewer"
