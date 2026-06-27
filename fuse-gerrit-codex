@@ -9,14 +9,16 @@ usage() {
 Usage:
   $SCRIPT_NAME --message MESSAGE [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --fix CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --help
 
 Flags:
   -h, --help          Show this help.
   --message MESSAGE  Commit message for a new refs/for/master change.
   --change CHANGE    Gerrit change number to amend.
+  --fix CHANGE       Gerrit change number to amend after fetching review comments.
   --patchset PATCHSET
-                     Gerrit patchset number. Valid only with --change.
+                     Gerrit patchset number. Valid only with --change or --fix.
   --bypass           Pass --dangerously-bypass-approvals-and-sandbox to codex.
                      Invalid with --runner.
   --runner RUNNER    Runner executable. Defaults to codex.
@@ -48,6 +50,7 @@ gerrit_reviewer=1000001 # ts-klassen
 have_message=0
 have_change=0
 have_patchset=0
+have_fix=0
 have_bypass=0
 have_runner=0
 runner_args=()
@@ -82,6 +85,14 @@ while (($# > 0)); do
       have_patchset=1
       shift 2
       ;;
+    --fix)
+      ((have_fix == 0)) || usage_error "duplicate --fix"
+      (($# >= 2)) || usage_error "--fix requires a value"
+      change=$2
+      [[ $change =~ ^[0-9]+$ ]] || usage_error "nonnumeric --fix"
+      have_fix=1
+      shift 2
+      ;;
     --bypass)
       ((have_bypass == 0)) || usage_error "duplicate --bypass"
       have_bypass=1
@@ -112,12 +123,13 @@ while (($# > 0)); do
   esac
 done
 
-if ((have_message == have_change)); then
-  usage_error "exactly one of --message or --change is required"
+mode_count=$((have_message + have_change + have_fix))
+if ((mode_count != 1)); then
+  usage_error "exactly one of --message, --change, or --fix is required"
 fi
 
-if ((have_patchset == 1 && have_change == 0)); then
-  usage_error "--patchset is valid only with --change"
+if ((have_patchset == 1 && have_change == 0 && have_fix == 0)); then
+  usage_error "--patchset is valid only with --change or --fix"
 fi
 
 if ((have_bypass == 1 && have_runner == 1)); then
@@ -132,11 +144,20 @@ for dependency in git bwrap cp mktemp fuse-overlayfs fusermount3; do
   command -v "$dependency" >/dev/null 2>&1 || missing_dependency "$dependency"
 done
 
+if ((have_fix == 1)); then
+  for dependency in ssh jq; do
+    command -v "$dependency" >/dev/null 2>&1 || missing_dependency "$dependency"
+  done
+fi
+
 tmp_root=
 overlay_repo=
 upper_dir=
 work_dir=
 overlay_mounted=0
+gerrit_ssh_target=
+gerrit_ssh_port=
+fix_prompt=
 
 cleanup() {
   local status=$?
@@ -229,6 +250,206 @@ checkout_fetch_head() {
   run_git clean -fd
 }
 
+parse_gerrit_ssh_url() {
+  local url=$1
+  local endpoint
+  local maybe_port
+
+  gerrit_ssh_target=
+  gerrit_ssh_port=
+
+  if [[ $url == ssh://* ]]; then
+    endpoint=${url#ssh://}
+    endpoint=${endpoint%%/*}
+  elif [[ $url != *://* && $url == *:* ]]; then
+    endpoint=${url%%:*}
+  else
+    return 1
+  fi
+
+  [[ -n $endpoint ]] || return 1
+
+  maybe_port=${endpoint##*:}
+  if [[ $endpoint == *:* && $maybe_port =~ ^[0-9]+$ ]]; then
+    gerrit_ssh_target=${endpoint%:*}
+    gerrit_ssh_port=$maybe_port
+  else
+    gerrit_ssh_target=$endpoint
+  fi
+
+  [[ -n $gerrit_ssh_target ]]
+}
+
+gerrit_query_json() {
+  local query_change=$1
+  local origin_url
+  local ssh_args=()
+
+  origin_url=$(git_overlay remote get-url origin) || return 1
+  parse_gerrit_ssh_url "$origin_url" || return 1
+
+  if [[ -n $gerrit_ssh_port ]]; then
+    ssh_args+=(-p "$gerrit_ssh_port")
+  fi
+
+  ssh_args+=("$gerrit_ssh_target" gerrit query --format=JSON --patch-sets --comments "change:$query_change")
+  ssh "${ssh_args[@]}"
+}
+
+build_fix_prompt() {
+  local query_change=$1
+  local query_file=$2
+
+  jq -r -s --arg change "$query_change" '
+def string_value:
+  if . == null then "" else tostring end;
+
+def account_name:
+  if type == "object" then
+    (.name // .username // .email // ._account_id // .accountId // "") | string_value
+  else
+    ""
+  end;
+
+def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp):
+  {
+    kind: $kind,
+    message: ($message | string_value | gsub("^[[:space:]]+|[[:space:]]+$"; "")),
+    patch_set: ($patch_set | string_value),
+    path: ($path | string_value),
+    line: ($line | string_value),
+    author: ($author | string_value),
+    timestamp: ($timestamp | string_value)
+  }
+  | select(.message != "");
+
+def comment_entry($patch_set; $path):
+  select(type == "object") as $comment
+  | entry(
+      "comment";
+      $comment.message;
+      ($comment.patchSet // $comment.patch_set // $comment.patchset // $patch_set);
+      ($comment.file // $comment.path // $path);
+      ($comment.line // ($comment.range? | (.end_line // .start_line)) // "");
+      (($comment.reviewer // $comment.author // $comment.updatedBy // {}) | account_name);
+      ($comment.updated // $comment.writtenOn // $comment.timestamp // "")
+    );
+
+def comment_entries($comments; $patch_set; $path):
+  if ($comments | type) == "array" then
+    $comments[] | comment_entry($patch_set; $path)
+  elif ($comments | type) == "object" then
+    if $comments | has("message") then
+      $comments | comment_entry($patch_set; $path)
+    else
+      $comments
+      | to_entries[]
+      | if (.value | type) == "array" then
+          comment_entries(.value; $patch_set; .key)
+        else
+          comment_entries(.value; $patch_set; $path)
+        end
+    end
+  else
+    empty
+  end;
+
+def patch_set_entries:
+  select(type == "object") as $patch_set
+  | ($patch_set.number // $patch_set.patchSet // $patch_set.patchset // "") as $patch_set_number
+  | (
+      ($patch_set.files // [])[]?
+      | select(type == "object")
+      | (.file // .path // .name // "") as $path
+      | comment_entries((.comments // []); $patch_set_number; $path)
+    ),
+    comment_entries(($patch_set.comments // []); $patch_set_number; "");
+
+def message_entries:
+  (.messages // [])[]?
+  | select(type == "object") as $message
+  | entry(
+      "message";
+      $message.message;
+      "";
+      "";
+      "";
+      (($message.author // {}) | account_name);
+      ($message.date // $message.timestamp // "")
+    );
+
+def dedupe:
+  reduce .[] as $item (
+    {seen: {}, items: []};
+    ($item | [.kind, .patch_set, .path, .line, .author, .timestamp, .message] | @json) as $key
+    | if .seen[$key] then
+        .
+      else
+        .seen[$key] = true
+        | .items += [$item]
+      end
+  )
+  | .items;
+
+def prompt_lines:
+  "Fix Gerrit review feedback for change \($change).",
+  "",
+  "Use the checked-out patch set as the starting point. Address the review feedback below, keep unrelated behavior unchanged, and preserve the existing commit message.",
+  "",
+  "Review feedback:",
+  (
+    to_entries[]
+    | .key as $index
+    | .value as $entry
+    | (
+        [
+          if $entry.patch_set != "" then "patch set \($entry.patch_set)" else empty end,
+          if $entry.path != "" then "\($entry.path)\(if $entry.line != "" then ":\($entry.line)" else "" end)" else empty end
+        ]
+        | if length == 0 then ["change message"] else . end
+        | join("; ")
+      ) as $location
+    | (
+        [
+          if $entry.author != "" then $entry.author else empty end,
+          if $entry.timestamp != "" then $entry.timestamp else empty end
+        ]
+        | if length == 0 then "" else " (" + join(", ") + ")" end
+      ) as $suffix
+    | "\($index + 1). \($location)\($suffix)",
+      ($entry.message | split("\n")[] | "   \(.)")
+  );
+
+([.[] | select(.type != "stats")]) as $objects
+| if ($objects | length) == 0 then
+    error("no Gerrit change found for change \($change)")
+  else
+    [
+      $objects[]
+      | message_entries,
+        comment_entries((.comments // []); ""; ""),
+        ((.patchSets // [])[]? | patch_set_entries),
+        ((.currentPatchSet // {}) | patch_set_entries)
+    ]
+    | dedupe
+    | if length == 0 then
+        error("no Gerrit review comments found for change \($change)")
+      else
+        prompt_lines
+      end
+  end
+' "$query_file"
+}
+
+prepare_fix_prompt() {
+  local query_change=$1
+  local query_file
+
+  query_file=$tmp_root/gerrit-query.json
+  gerrit_query_json "$query_change" >"$query_file" || return 1
+  fix_prompt=$(build_fix_prompt "$query_change" "$query_file") || return 1
+}
+
 if ((have_message == 1)); then
   run_git fetch origin master
   checkout_fetch_head
@@ -259,6 +480,11 @@ else
 
   run_git fetch origin "$target_ref"
   checkout_fetch_head
+fi
+
+if ((have_fix == 1)); then
+  prepare_fix_prompt "$change" || die "failed to fetch Gerrit review comments for change $change"
+  runner_args+=("$fix_prompt")
 fi
 
 bwrap_ro_git() {
