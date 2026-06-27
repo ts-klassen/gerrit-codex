@@ -155,8 +155,6 @@ overlay_repo=
 upper_dir=
 work_dir=
 overlay_mounted=0
-gerrit_ssh_target=
-gerrit_ssh_port=
 fix_prompt=
 
 cleanup() {
@@ -250,63 +248,36 @@ checkout_fetch_head() {
   run_git clean -fd
 }
 
-parse_gerrit_ssh_url() {
-  local url=$1
-  local endpoint
-  local maybe_port
-
-  gerrit_ssh_target=
-  gerrit_ssh_port=
-
-  if [[ $url == ssh://* ]]; then
-    endpoint=${url#ssh://}
-    endpoint=${endpoint%%/*}
-  elif [[ $url != *://* && $url == *:* ]]; then
-    endpoint=${url%%:*}
-  else
-    return 1
-  fi
-
-  [[ -n $endpoint ]] || return 1
-
-  maybe_port=${endpoint##*:}
-  if [[ $endpoint == *:* && $maybe_port =~ ^[0-9]+$ ]]; then
-    gerrit_ssh_target=${endpoint%:*}
-    gerrit_ssh_port=$maybe_port
-  else
-    gerrit_ssh_target=$endpoint
-  fi
-
-  [[ -n $gerrit_ssh_target ]]
-}
-
-gerrit_query_json() {
+gerrit_comments_json() {
   local query_change=$1
-  local origin_url
-  local ssh_args=()
+  local change_suffix
+  local revision
+  local meta_ref
 
-  origin_url=$(git_overlay remote get-url origin) || return 1
-  parse_gerrit_ssh_url "$origin_url" || return 1
+  change_suffix=$(last_two_digits "$query_change")
+  revision=$(git_overlay rev-parse HEAD) || return 1
+  meta_ref=refs/changes/$change_suffix/$query_change/meta
 
-  if [[ -n $gerrit_ssh_port ]]; then
-    ssh_args+=(-p "$gerrit_ssh_port")
+  git_overlay fetch origin "$meta_ref" >/dev/null || return 1
+
+  if git_overlay cat-file -e "FETCH_HEAD:$revision" 2>/dev/null; then
+    git_overlay show "FETCH_HEAD:$revision"
+  else
+    printf '{"comments":[]}\n'
   fi
-
-  ssh_args+=("$gerrit_ssh_target" gerrit query --format=JSON --patch-sets --comments "change:$query_change")
-  ssh "${ssh_args[@]}"
 }
 
 build_fix_prompt() {
   local query_change=$1
   local query_file=$2
 
-  jq -r -s --arg change "$query_change" '
+  jq -r --arg change "$query_change" '
 def string_value:
   if . == null then "" else tostring end;
 
 def account_name:
   if type == "object" then
-    (.name // .username // .email // ._account_id // .accountId // "") | string_value
+    (.name // .username // .email // ._account_id // .accountId // .id // "") | string_value
   else
     ""
   end;
@@ -334,9 +305,8 @@ def comment_unresolved:
     false
   end;
 
-def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp; $id; $in_reply_to; $has_resolution_state; $unresolved):
+def entry($message; $patch_set; $path; $line; $author; $timestamp; $id; $in_reply_to; $has_resolution_state; $unresolved):
   {
-    kind: $kind,
     message: ($message | string_value | gsub("^[[:space:]]+|[[:space:]]+$"; "")),
     patch_set: ($patch_set | string_value),
     path: ($path | string_value),
@@ -350,56 +320,49 @@ def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp; $id; $
   }
   | select(.message != "");
 
-def comment_entry($patch_set; $path):
+def comment_entry:
   select(type == "object") as $comment
+  | ($comment.key.patchSetId // $comment.patchSet // $comment.patch_set // $comment.patchset // "") as $comment_patch_set
+  | ($comment.key.filename // $comment.file // $comment.path // "") as $comment_path
+  | select(($comment_path | string_value) != "")
   | entry(
-      "comment";
       $comment.message;
-      ($comment.patchSet // $comment.patch_set // $comment.patchset // $patch_set);
-      ($comment.file // $comment.path // $path);
-      ($comment.line // ($comment.range? | (.end_line // .start_line)) // "");
+      $comment_patch_set;
+      $comment_path;
+      ($comment.lineNbr // $comment.line // ($comment.range? | (.end_line // .start_line)) // "");
       (($comment.reviewer // $comment.author // $comment.updatedBy // {}) | account_name);
-      ($comment.updated // $comment.writtenOn // $comment.timestamp // "");
-      ($comment.id // "");
-      ($comment.in_reply_to // $comment.inReplyTo // "");
+      ($comment.writtenOn // $comment.updated // $comment.timestamp // "");
+      ($comment.key.uuid // $comment.id // "");
+      ($comment.parentUuid // $comment.in_reply_to // $comment.inReplyTo // "");
       ($comment | has_resolution_state);
       ($comment | comment_unresolved)
     );
 
-def comment_entries($comments; $patch_set; $path):
+def comment_entries($comments):
   if ($comments | type) == "array" then
-    $comments[] | comment_entry($patch_set; $path)
+    $comments[] | comment_entry
   elif ($comments | type) == "object" then
-    if $comments | has("message") then
-      $comments | comment_entry($patch_set; $path)
+    if $comments | has("comments") then
+      comment_entries($comments.comments)
+    elif $comments | has("message") then
+      $comments | comment_entry
     else
       $comments
       | to_entries[]
       | if (.value | type) == "array" then
-          comment_entries(.value; $patch_set; .key)
+          comment_entries(.value)
         else
-          comment_entries(.value; $patch_set; $path)
+          comment_entries(.value)
         end
     end
   else
     empty
   end;
 
-def patch_set_entries:
-  select(type == "object") as $patch_set
-  | ($patch_set.number // $patch_set.patchSet // $patch_set.patchset // "") as $patch_set_number
-  | (
-      ($patch_set.files // [])[]?
-      | select(type == "object")
-      | (.file // .path // .name // "") as $path
-      | comment_entries((.comments // []); $patch_set_number; $path)
-    ),
-    comment_entries(($patch_set.comments // []); $patch_set_number; "");
-
 def dedupe:
   reduce .[] as $item (
     {seen: {}, items: []};
-    ($item | [.kind, .id, .in_reply_to, .patch_set, .path, .line, .author, .timestamp, .message] | @json) as $key
+    ($item | [.id, .in_reply_to, .patch_set, .path, .line, .author, .timestamp, .message] | @json) as $key
     | if .seen[$key] then
         .
       else
@@ -435,7 +398,7 @@ def thread_root($items):
   end;
 
 def comment_order:
-  (.timestamp | tonumber?) // .order // 0;
+  (.timestamp | fromdateiso8601?) // (.timestamp | tonumber?) // .order // 0;
 
 def unresolved_threads:
   . as $items
@@ -465,6 +428,40 @@ def unresolved_threads:
         end
     ];
 
+def line_sort:
+  (.line | tonumber?) // -1;
+
+def location_key:
+  [.patch_set, .path, .line];
+
+def grouped_by_location:
+  sort_by(.patch_set, .path, line_sort, .line, .order)
+  | reduce .[] as $item (
+      [];
+      if length > 0 and .[-1].key == ($item | location_key) then
+        .[-1].items += [$item]
+      else
+        . + [{key: ($item | location_key), items: [$item]}]
+      end
+    );
+
+def location_label($entry):
+  [
+    if $entry.patch_set != "" then "patch set \($entry.patch_set)" else empty end,
+    if $entry.path != "" then "\($entry.path)\(if $entry.line != "" then ":\($entry.line)" else "" end)" else empty end
+  ]
+  | if length == 0 then ["comment"] else . end
+  | join("; ");
+
+def comment_lines($message):
+  ($message | split("\n")) as $lines
+  | if ($lines | length) == 0 then
+      empty
+    else
+      "   - \($lines[0])",
+      ($lines[1:][] | "     \(.)")
+    end;
+
 def prompt_lines:
   "Fix Gerrit review comments for change \($change).",
   "",
@@ -472,46 +469,25 @@ def prompt_lines:
   "",
   "Review comments:",
   (
-    to_entries[]
+    grouped_by_location
+    | to_entries[]
     | .key as $index
-    | .value as $entry
-    | (
-        [
-          if $entry.patch_set != "" then "patch set \($entry.patch_set)" else empty end,
-          if $entry.path != "" then "\($entry.path)\(if $entry.line != "" then ":\($entry.line)" else "" end)" else empty end
-        ]
-        | if length == 0 then ["change comment"] else . end
-        | join("; ")
-      ) as $location
-    | (
-        [
-          if $entry.author != "" then $entry.author else empty end,
-          if $entry.timestamp != "" then $entry.timestamp else empty end
-        ]
-        | if length == 0 then "" else " (" + join(", ") + ")" end
-      ) as $suffix
-    | "\($index + 1). \($location)\($suffix)",
-      ($entry.message | split("\n")[] | "   \(.)")
+    | .value as $group
+    | ($group.items[0]) as $entry
+    | "\($index + 1). \(location_label($entry))",
+      ($group.items[] | comment_lines(.message))
   );
 
-([.[] | select(.type != "stats")]) as $objects
-| if ($objects | length) == 0 then
-    error("no Gerrit change found for change \($change)")
+[
+  comment_entries(.)
+]
+| dedupe
+| with_order
+| unresolved_threads
+| if length == 0 then
+    error("no unresolved Gerrit review comments found for change \($change)")
   else
-    [
-      $objects[]
-      | comment_entries((.comments // []); ""; ""),
-        ((.patchSets // [])[]? | patch_set_entries),
-        ((.currentPatchSet // {}) | patch_set_entries)
-    ]
-    | dedupe
-    | with_order
-    | unresolved_threads
-    | if length == 0 then
-        error("no unresolved Gerrit review comments found for change \($change)")
-      else
-        prompt_lines
-      end
+    prompt_lines
   end
 ' "$query_file"
 }
@@ -520,8 +496,8 @@ prepare_fix_prompt() {
   local query_change=$1
   local query_file
 
-  query_file=$tmp_root/gerrit-query.json
-  gerrit_query_json "$query_change" >"$query_file" || return 1
+  query_file=$tmp_root/gerrit-comments.json
+  gerrit_comments_json "$query_change" >"$query_file" || return 1
   fix_prompt=$(build_fix_prompt "$query_change" "$query_file") || return 1
 }
 
