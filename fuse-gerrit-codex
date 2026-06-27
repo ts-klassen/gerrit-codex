@@ -251,27 +251,32 @@ checkout_fetch_head() {
 gerrit_comments_json() {
   local query_change=$1
   local change_suffix
-  local revision
   local meta_ref
+  local tree_paths
+  local tree_path
 
   change_suffix=$(last_two_digits "$query_change")
-  revision=$(git_overlay rev-parse HEAD) || return 1
   meta_ref=refs/changes/$change_suffix/$query_change/meta
 
   git_overlay fetch origin "$meta_ref" >/dev/null || return 1
 
-  if git_overlay cat-file -e "FETCH_HEAD:$revision" 2>/dev/null; then
-    git_overlay show "FETCH_HEAD:$revision"
-  else
+  tree_paths=$(git_overlay ls-tree -r --name-only FETCH_HEAD) || return 1
+  if [[ -z $tree_paths ]]; then
     printf '{"comments":[]}\n'
+    return 0
   fi
+
+  while IFS= read -r tree_path; do
+    [[ -n $tree_path ]] || continue
+    git_overlay show "FETCH_HEAD:$tree_path" || return 1
+  done <<< "$tree_paths"
 }
 
 build_fix_prompt() {
   local query_change=$1
   local query_file=$2
 
-  jq -r --arg change "$query_change" '
+  jq -r -s --arg change "$query_change" '
 def string_value:
   if . == null then "" else tostring end;
 
@@ -428,39 +433,36 @@ def unresolved_threads:
         end
     ];
 
-def line_sort:
-  (.line | tonumber?) // -1;
+def thread_key($items):
+  (thread_root($items)) as $root
+  | if $root != "" then
+      $root
+    elif .id != "" then
+      .id
+    else
+      "order:\(.order)"
+    end;
 
-def location_key:
-  [.patch_set, .path, .line];
-
-def grouped_by_location:
-  sort_by(.patch_set, .path, line_sort, .line, .order)
-  | reduce .[] as $item (
+def grouped_by_thread:
+  . as $items
+  | reduce ($items | sort_by(comment_order, .order)[]) as $item (
       [];
-      if length > 0 and .[-1].key == ($item | location_key) then
-        .[-1].items += [$item]
-      else
-        . + [{key: ($item | location_key), items: [$item]}]
-      end
-    );
+      ($item | thread_key($items)) as $thread
+      | if any(.[]; .key == $thread) then
+          map(if .key == $thread then .items += [$item] else . end)
+        else
+          . + [{key: $thread, items: [$item]}]
+        end
+    )
+  | map(.items |= sort_by(comment_order, .order));
 
 def location_label($entry):
-  [
-    if $entry.patch_set != "" then "patch set \($entry.patch_set)" else empty end,
-    if $entry.path != "" then "\($entry.path)\(if $entry.line != "" then ":\($entry.line)" else "" end)" else empty end
-  ]
-  | if length == 0 then ["comment"] else . end
-  | join("; ");
+  "patch set \(if $entry.patch_set != "" then $entry.patch_set else "?" end); \(if $entry.path != "" then $entry.path else "?" end):\(if $entry.line != "" then $entry.line else "?" end)";
 
-def comment_lines($message):
-  ($message | split("\n")) as $lines
-  | if ($lines | length) == 0 then
-      empty
-    else
-      "   - \($lines[0])",
-      ($lines[1:][] | "     \(.)")
-    end;
+def comment_lines($entry):
+  ($entry.message | split("\n")) as $lines
+  | "   - \(location_label($entry))",
+    ($lines[] | "     \(.)");
 
 def prompt_lines:
   "Fix Gerrit review comments for change \($change).",
@@ -469,17 +471,17 @@ def prompt_lines:
   "",
   "Review comments:",
   (
-    grouped_by_location
+    grouped_by_thread
     | to_entries[]
     | .key as $index
     | .value as $group
-    | ($group.items[0]) as $entry
-    | "\($index + 1). \(location_label($entry))",
-      ($group.items[] | comment_lines(.message))
+    | "\($index + 1). Review thread",
+      ($group.items[] | comment_lines(.))
   );
 
 [
-  comment_entries(.)
+  .[]
+  | comment_entries(.)
 ]
 | dedupe
 | with_order
