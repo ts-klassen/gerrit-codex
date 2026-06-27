@@ -311,7 +311,30 @@ def account_name:
     ""
   end;
 
-def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp):
+def bool_value:
+  if type == "boolean" then
+    .
+  elif type == "string" then
+    ascii_downcase == "true"
+  elif type == "number" then
+    . != 0
+  else
+    false
+  end;
+
+def has_resolution_state:
+  has("unresolved") or has("resolved");
+
+def comment_unresolved:
+  if has("unresolved") then
+    .unresolved | bool_value
+  elif has("resolved") then
+    (.resolved | bool_value) | not
+  else
+    false
+  end;
+
+def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp; $id; $in_reply_to; $has_resolution_state; $unresolved):
   {
     kind: $kind,
     message: ($message | string_value | gsub("^[[:space:]]+|[[:space:]]+$"; "")),
@@ -319,7 +342,11 @@ def entry($kind; $message; $patch_set; $path; $line; $author; $timestamp):
     path: ($path | string_value),
     line: ($line | string_value),
     author: ($author | string_value),
-    timestamp: ($timestamp | string_value)
+    timestamp: ($timestamp | string_value),
+    id: ($id | string_value),
+    in_reply_to: ($in_reply_to | string_value),
+    has_resolution_state: $has_resolution_state,
+    unresolved: $unresolved
   }
   | select(.message != "");
 
@@ -332,7 +359,11 @@ def comment_entry($patch_set; $path):
       ($comment.file // $comment.path // $path);
       ($comment.line // ($comment.range? | (.end_line // .start_line)) // "");
       (($comment.reviewer // $comment.author // $comment.updatedBy // {}) | account_name);
-      ($comment.updated // $comment.writtenOn // $comment.timestamp // "")
+      ($comment.updated // $comment.writtenOn // $comment.timestamp // "");
+      ($comment.id // "");
+      ($comment.in_reply_to // $comment.inReplyTo // "");
+      ($comment | has_resolution_state);
+      ($comment | comment_unresolved)
     );
 
 def comment_entries($comments; $patch_set; $path):
@@ -365,23 +396,10 @@ def patch_set_entries:
     ),
     comment_entries(($patch_set.comments // []); $patch_set_number; "");
 
-def message_entries:
-  (.messages // [])[]?
-  | select(type == "object") as $message
-  | entry(
-      "message";
-      $message.message;
-      "";
-      "";
-      "";
-      (($message.author // {}) | account_name);
-      ($message.date // $message.timestamp // "")
-    );
-
 def dedupe:
   reduce .[] as $item (
     {seen: {}, items: []};
-    ($item | [.kind, .patch_set, .path, .line, .author, .timestamp, .message] | @json) as $key
+    ($item | [.kind, .id, .in_reply_to, .patch_set, .path, .line, .author, .timestamp, .message] | @json) as $key
     | if .seen[$key] then
         .
       else
@@ -391,12 +409,68 @@ def dedupe:
   )
   | .items;
 
+def with_order:
+  [
+    to_entries[]
+    | .value + {order: .key}
+  ];
+
+def thread_root($items):
+  def parent_id($id):
+    [$items[] | select(.id == $id) | .in_reply_to | select(. != "")][0] // "";
+  def root_id($id):
+    if $id == "" then
+      ""
+    else
+      (parent_id($id)) as $parent
+      | if $parent == "" then $id else root_id($parent) end
+    end;
+
+  if .id == "" and .in_reply_to == "" then
+    ""
+  elif .in_reply_to != "" then
+    root_id(.in_reply_to)
+  else
+    root_id(.id)
+  end;
+
+def comment_order:
+  (.timestamp | tonumber?) // .order // 0;
+
+def unresolved_threads:
+  . as $items
+  | (
+      reduce $items[] as $item (
+        {};
+        ($item | thread_root($items)) as $root
+        | if $root == "" or ($item.has_resolution_state | not) then
+            .
+          else
+            .[$root] as $current
+            | if $current == null or ($item | comment_order) >= ($current | comment_order) then
+                .[$root] = $item
+              else
+                .
+              end
+          end
+      )
+    ) as $latest_by_thread
+  | [
+      $items[]
+      | (. | thread_root($items)) as $root
+      | if $root == "" or ($latest_by_thread[$root] == null) then
+          .
+        else
+          select($latest_by_thread[$root].unresolved)
+        end
+    ];
+
 def prompt_lines:
-  "Fix Gerrit review feedback for change \($change).",
+  "Fix Gerrit review comments for change \($change).",
   "",
-  "Use the checked-out patch set as the starting point. Address the review feedback below, keep unrelated behavior unchanged, and preserve the existing commit message.",
+  "Use the checked-out patch set as the starting point. Address the review comments below, and keep unrelated behavior unchanged.",
   "",
-  "Review feedback:",
+  "Review comments:",
   (
     to_entries[]
     | .key as $index
@@ -406,7 +480,7 @@ def prompt_lines:
           if $entry.patch_set != "" then "patch set \($entry.patch_set)" else empty end,
           if $entry.path != "" then "\($entry.path)\(if $entry.line != "" then ":\($entry.line)" else "" end)" else empty end
         ]
-        | if length == 0 then ["change message"] else . end
+        | if length == 0 then ["change comment"] else . end
         | join("; ")
       ) as $location
     | (
@@ -426,14 +500,15 @@ def prompt_lines:
   else
     [
       $objects[]
-      | message_entries,
-        comment_entries((.comments // []); ""; ""),
+      | comment_entries((.comments // []); ""; ""),
         ((.patchSets // [])[]? | patch_set_entries),
         ((.currentPatchSet // {}) | patch_set_entries)
     ]
     | dedupe
+    | with_order
+    | unresolved_threads
     | if length == 0 then
-        error("no Gerrit review comments found for change \($change)")
+        error("no unresolved Gerrit review comments found for change \($change)")
       else
         prompt_lines
       end
