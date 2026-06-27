@@ -7,8 +7,8 @@ SCRIPT_NAME=${0##*/}
 usage() {
   cat <<EOF
 Usage:
-  $SCRIPT_NAME --message MESSAGE [--runner RUNNER] [-- RUNNER_ARGS...]
-  $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --message MESSAGE [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --help
 
 Flags:
@@ -17,6 +17,8 @@ Flags:
   --change CHANGE    Gerrit change number to amend.
   --patchset PATCHSET
                      Gerrit patchset number. Valid only with --change.
+  --bypass           Pass --dangerously-bypass-approvals-and-sandbox to codex.
+                     Invalid with --runner.
   --runner RUNNER    Runner executable. Defaults to codex.
   --                 Pass the remaining arguments to the runner.
 EOF
@@ -46,6 +48,7 @@ gerrit_reviewer=1000001 # ts-klassen
 have_message=0
 have_change=0
 have_patchset=0
+have_bypass=0
 have_runner=0
 runner_args=()
 
@@ -79,6 +82,11 @@ while (($# > 0)); do
       have_patchset=1
       shift 2
       ;;
+    --bypass)
+      ((have_bypass == 0)) || usage_error "duplicate --bypass"
+      have_bypass=1
+      shift
+      ;;
     --runner)
       ((have_runner == 0)) || usage_error "duplicate --runner"
       (($# >= 2)) || usage_error "--runner requires a value"
@@ -110,6 +118,14 @@ fi
 
 if ((have_patchset == 1 && have_change == 0)); then
   usage_error "--patchset is valid only with --change"
+fi
+
+if ((have_bypass == 1 && have_runner == 1)); then
+  usage_error "--bypass is invalid with --runner"
+fi
+
+if ((have_bypass == 1)); then
+  runner_args=(--dangerously-bypass-approvals-and-sandbox "${runner_args[@]}")
 fi
 
 for dependency in git bwrap cp mktemp fuse-overlayfs fusermount3; do
