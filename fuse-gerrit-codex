@@ -10,7 +10,7 @@ Usage:
   $SCRIPT_NAME --message MESSAGE [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --fix CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
-  $SCRIPT_NAME --review CHANGE [--patchset PATCHSET] [--lang LANG]
+  $SCRIPT_NAME --review CHANGE [--patchset PATCHSET] [--lang LANG] [--bypass]
   $SCRIPT_NAME --help
 
 Flags:
@@ -25,7 +25,7 @@ Flags:
   --lang LANG        Prompt string for Gerrit review language/style.
                      Valid only with --review.
   --bypass           Pass --dangerously-bypass-approvals-and-sandbox to codex.
-                     Invalid with --runner or --review.
+                     Invalid with --runner.
   --runner RUNNER    Runner executable. Defaults to codex.
                      Invalid with --review.
   --                 Pass the remaining arguments to the runner.
@@ -170,10 +170,6 @@ fi
 
 if ((have_review == 1 && have_runner == 1)); then
   usage_error "--runner is invalid with --review"
-fi
-
-if ((have_review == 1 && have_bypass == 1)); then
-  usage_error "--bypass is invalid with --review"
 fi
 
 if ((have_review == 1 && have_runner_args == 1)); then
