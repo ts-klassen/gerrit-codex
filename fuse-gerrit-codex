@@ -10,7 +10,7 @@ Usage:
   $SCRIPT_NAME --message MESSAGE [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --fix CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
-  $SCRIPT_NAME --review CHANGE [--patchset PATCHSET]
+  $SCRIPT_NAME --review CHANGE [--patchset PATCHSET] [--lang LANG]
   $SCRIPT_NAME --help
 
 Flags:
@@ -22,6 +22,8 @@ Flags:
                      Runs three codex exec review reviewers, then one codex exec master.
   --patchset PATCHSET
                      Gerrit patchset number. Valid only with --change, --fix, or --review.
+  --lang LANG        Prompt string for Gerrit review language/style.
+                     Valid only with --review.
   --bypass           Pass --dangerously-bypass-approvals-and-sandbox to codex.
                      Invalid with --runner or --review.
   --runner RUNNER    Runner executable. Defaults to codex.
@@ -50,6 +52,7 @@ missing_dependency() {
 message=
 change=
 patchset=
+review_lang=
 runner=codex
 gerrit_reviewer=1000001 # ts-klassen
 have_message=0
@@ -57,6 +60,7 @@ have_change=0
 have_patchset=0
 have_fix=0
 have_review=0
+have_lang=0
 have_bypass=0
 have_runner=0
 have_runner_args=0
@@ -108,6 +112,14 @@ while (($# > 0)); do
       have_review=1
       shift 2
       ;;
+    --lang)
+      ((have_lang == 0)) || usage_error "duplicate --lang"
+      (($# >= 2)) || usage_error "--lang requires a value"
+      review_lang=$2
+      [[ -n $review_lang ]] || usage_error "empty --lang"
+      have_lang=1
+      shift 2
+      ;;
     --bypass)
       ((have_bypass == 0)) || usage_error "duplicate --bypass"
       have_bypass=1
@@ -146,6 +158,10 @@ fi
 
 if ((have_patchset == 1 && have_change == 0 && have_fix == 0 && have_review == 0)); then
   usage_error "--patchset is valid only with --change, --fix, or --review"
+fi
+
+if ((have_lang == 1 && have_review == 0)); then
+  usage_error "--lang is valid only with --review"
 fi
 
 if ((have_bypass == 1 && have_runner == 1)); then
@@ -594,10 +610,11 @@ build_master_review_prompt() {
   local query_change=$1
   local query_patchset=$2
   local commit_sha=$3
+  local review_lang=$4
   local reviewer_index
   local reviewer_file
 
-  shift 3
+  shift 4
 
   cat <<EOF
 You are the master reviewer for Gerrit change $query_change patch set $query_patchset.
@@ -608,8 +625,19 @@ Return only JSON matching the supplied JSON schema. The script will convert vote
 
 Voting rules:
 - If you include one or more review comments, set vote to -1.
-- If you include no review comments, set vote to 1, set comments to [], and set message to "Codex review: no findings.".
+EOF
 
+  if [[ -n $review_lang ]]; then
+    cat <<'EOF'
+- If you include no review comments, set vote to 1, set comments to [], and set message to an equivalent of "Codex review: no findings." in the requested language/style.
+EOF
+  else
+    cat <<'EOF'
+- If you include no review comments, set vote to 1, set comments to [], and set message to "Codex review: no findings.".
+EOF
+  fi
+
+  cat <<'EOF'
 Consensus rules:
 - If all three reviewers identify the same underlying issue, independently verify it and normally include it when it is correct, actionable, and worth blocking on.
 - If two reviewers identify the same underlying issue, include it only after independent verification shows it is a meaningful correctness, maintainability, or user-visible problem.
@@ -624,6 +652,18 @@ Comment rules:
 - Set unresolved to true for each comment.
 - Do not mention reviewer identities, voting mechanics, JSON schema, or this aggregation process in Gerrit comments.
 
+EOF
+
+  if [[ -n $review_lang ]]; then
+    cat <<EOF
+Language rule:
+- Write Gerrit-facing review text in this requested language/style: $review_lang
+- Apply this to the top-level message and every review comment message.
+
+EOF
+  fi
+
+  cat <<'EOF'
 Reviewer outputs:
 
 EOF
@@ -692,7 +732,7 @@ run_codex_review_master() {
   log_file=$tmp_root/review-master.log
 
   write_master_review_schema "$schema_file"
-  build_master_review_prompt "$query_change" "$query_patchset" "$commit_sha" "$@" >"$prompt_file"
+  build_master_review_prompt "$query_change" "$query_patchset" "$commit_sha" "$review_lang" "$@" >"$prompt_file"
 
   printf '%s: starting master review aggregation\n' "$SCRIPT_NAME" >&2
   if bwrap_ro_checkout --setenv GIT_OPTIONAL_LOCKS 0 -- "$runner" exec "${runner_args[@]}" --output-schema "$schema_file" -o "$output_file" - <"$prompt_file" >"$log_file" 2>&1; then
