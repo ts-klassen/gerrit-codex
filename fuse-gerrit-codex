@@ -10,6 +10,7 @@ Usage:
   $SCRIPT_NAME --message MESSAGE [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --change CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
   $SCRIPT_NAME --fix CHANGE [--patchset PATCHSET] [--bypass] [--runner RUNNER] [-- RUNNER_ARGS...]
+  $SCRIPT_NAME --review CHANGE [--patchset PATCHSET]
   $SCRIPT_NAME --help
 
 Flags:
@@ -17,12 +18,16 @@ Flags:
   --message MESSAGE  Commit message for a new refs/for/master change.
   --change CHANGE    Gerrit change number to amend.
   --fix CHANGE       Gerrit change number to amend after fetching review comments.
+  --review CHANGE    Gerrit change number to review and post comments for.
+                     Runs three codex exec review reviewers, then one codex exec master.
   --patchset PATCHSET
-                     Gerrit patchset number. Valid only with --change or --fix.
+                     Gerrit patchset number. Valid only with --change, --fix, or --review.
   --bypass           Pass --dangerously-bypass-approvals-and-sandbox to codex.
-                     Invalid with --runner.
+                     Invalid with --runner or --review.
   --runner RUNNER    Runner executable. Defaults to codex.
+                     Invalid with --review.
   --                 Pass the remaining arguments to the runner.
+                     Invalid with --review.
 EOF
 }
 
@@ -51,8 +56,10 @@ have_message=0
 have_change=0
 have_patchset=0
 have_fix=0
+have_review=0
 have_bypass=0
 have_runner=0
+have_runner_args=0
 runner_args=()
 
 while (($# > 0)); do
@@ -93,6 +100,14 @@ while (($# > 0)); do
       have_fix=1
       shift 2
       ;;
+    --review)
+      ((have_review == 0)) || usage_error "duplicate --review"
+      (($# >= 2)) || usage_error "--review requires a value"
+      change=$2
+      [[ $change =~ ^[0-9]+$ ]] || usage_error "nonnumeric --review"
+      have_review=1
+      shift 2
+      ;;
     --bypass)
       ((have_bypass == 0)) || usage_error "duplicate --bypass"
       have_bypass=1
@@ -108,6 +123,7 @@ while (($# > 0)); do
       ;;
     --)
       shift
+      have_runner_args=1
       runner_args=("$@")
       break
       ;;
@@ -123,17 +139,29 @@ while (($# > 0)); do
   esac
 done
 
-mode_count=$((have_message + have_change + have_fix))
+mode_count=$((have_message + have_change + have_fix + have_review))
 if ((mode_count != 1)); then
-  usage_error "exactly one of --message, --change, or --fix is required"
+  usage_error "exactly one of --message, --change, --fix, or --review is required"
 fi
 
-if ((have_patchset == 1 && have_change == 0 && have_fix == 0)); then
-  usage_error "--patchset is valid only with --change or --fix"
+if ((have_patchset == 1 && have_change == 0 && have_fix == 0 && have_review == 0)); then
+  usage_error "--patchset is valid only with --change, --fix, or --review"
 fi
 
 if ((have_bypass == 1 && have_runner == 1)); then
   usage_error "--bypass is invalid with --runner"
+fi
+
+if ((have_review == 1 && have_runner == 1)); then
+  usage_error "--runner is invalid with --review"
+fi
+
+if ((have_review == 1 && have_bypass == 1)); then
+  usage_error "--bypass is invalid with --review"
+fi
+
+if ((have_review == 1 && have_runner_args == 1)); then
+  usage_error "RUNNER_ARGS are invalid with --review"
 fi
 
 if ((have_bypass == 1)); then
@@ -144,7 +172,7 @@ for dependency in git bwrap cp mktemp fuse-overlayfs fusermount3; do
   command -v "$dependency" >/dev/null 2>&1 || missing_dependency "$dependency"
 done
 
-if ((have_fix == 1)); then
+if ((have_fix == 1 || have_review == 1)); then
   for dependency in ssh jq; do
     command -v "$dependency" >/dev/null 2>&1 || missing_dependency "$dependency"
   done
@@ -156,6 +184,9 @@ upper_dir=
 work_dir=
 overlay_mounted=0
 fix_prompt=
+review_master_output=
+selected_patchset=
+gerrit_ssh_args=()
 
 cleanup() {
   local status=$?
@@ -246,6 +277,14 @@ checkout_fetch_head() {
   run_git checkout -f FETCH_HEAD
   run_git reset --hard FETCH_HEAD
   run_git clean -fd
+}
+
+reset_review_checkout() {
+  local commit_sha=$1
+
+  run_git checkout -f "$commit_sha"
+  run_git reset --hard "$commit_sha"
+  run_git clean -fdx
 }
 
 gerrit_comments_json() {
@@ -503,6 +542,408 @@ prepare_fix_prompt() {
   fix_prompt=$(build_fix_prompt "$query_change" "$query_file") || return 1
 }
 
+write_master_review_schema() {
+  local schema_file=$1
+
+  cat >"$schema_file" <<'EOF'
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["message", "vote", "comments"],
+  "properties": {
+    "message": {
+      "type": "string",
+      "minLength": 1
+    },
+    "vote": {
+      "type": "integer",
+      "enum": [-1, 1]
+    },
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "message", "unresolved"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "unresolved": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
+EOF
+}
+
+build_master_review_prompt() {
+  local query_change=$1
+  local query_patchset=$2
+  local commit_sha=$3
+  local reviewer_index
+  local reviewer_file
+
+  shift 3
+
+  cat <<EOF
+You are the master reviewer for Gerrit change $query_change patch set $query_patchset.
+
+The patch set commit is $commit_sha and is already checked out. Three independent reviewer outputs are provided below. Verify each proposed finding yourself against the checked-out repository and the commit diff. Treat reviewer agreement as a confidence signal. Comment only on findings that are correct, actionable, and worth posting to Gerrit. Discard false positives, duplicates, speculative concerns, style-only issues, and comments that are not supported by the code.
+
+Return only JSON matching the supplied JSON schema. The script will convert vote to Gerrit Code-Review and group comments by file path before posting.
+
+Voting rules:
+- If you include one or more review comments, set vote to -1.
+- If you include no review comments, set vote to 1, set comments to [], and set message to "Codex review: no findings.".
+
+Consensus rules:
+- If all three reviewers identify the same underlying issue, independently verify it and normally include it when it is correct, actionable, and worth blocking on.
+- If two reviewers identify the same underlying issue, include it only after independent verification shows it is a meaningful correctness, maintainability, or user-visible problem.
+- If exactly one reviewer identifies an issue, be highly skeptical and default to discarding it. Include a one-reviewer issue only when independent verification shows it is clearly severe, such as a compile failure, test failure, crash, data loss, security issue, or definite behavioral regression.
+- Do not set vote to -1 solely because of issues that only one reviewer mentioned unless they meet that clearly severe bar.
+
+Comment rules:
+- Each comment must include path, line, message, and unresolved.
+- Use repository-relative file paths.
+- Prefer inline comments on changed lines in the new revision.
+- Use line 0 only for a file-level comment when no specific line is appropriate.
+- Set unresolved to true for each comment.
+- Do not mention reviewer identities, voting mechanics, JSON schema, or this aggregation process in Gerrit comments.
+
+Reviewer outputs:
+
+EOF
+
+  reviewer_index=1
+  for reviewer_file in "$@"; do
+    printf '<reviewer id="%d">\n' "$reviewer_index"
+    if [[ -s $reviewer_file ]]; then
+      cat "$reviewer_file"
+    else
+      printf '(empty reviewer output)\n'
+    fi
+    printf '\n</reviewer>\n\n'
+    ((reviewer_index++))
+  done
+}
+
+print_log_tail() {
+  local log_file=$1
+
+  [[ -s $log_file ]] || return 0
+  printf '%s: last log lines from %s:\n' "$SCRIPT_NAME" "$log_file" >&2
+  tail -n 80 "$log_file" >&2 || true
+}
+
+run_codex_reviewer() {
+  local reviewer_index=$1
+  local query_change=$2
+  local query_patchset=$3
+  local commit_sha=$4
+  local output_file=$5
+  local log_file=$6
+  local status
+
+  printf '%s: starting reviewer %d/3\n' "$SCRIPT_NAME" "$reviewer_index" >&2
+  if bwrap_ro_checkout --setenv GIT_OPTIONAL_LOCKS 0 -- "$runner" exec "${runner_args[@]}" review --commit "$commit_sha" --title "Gerrit change $query_change patch set $query_patchset" -o "$output_file" >"$log_file" 2>&1; then
+    if [[ -s $output_file ]]; then
+      printf '%s: reviewer %d/3 finished\n' "$SCRIPT_NAME" "$reviewer_index" >&2
+      return 0
+    fi
+
+    printf '%s: reviewer %d/3 produced no final output\n' "$SCRIPT_NAME" "$reviewer_index" >&2
+  else
+    status=$?
+    printf '%s: reviewer %d/3 failed with status %d\n' "$SCRIPT_NAME" "$reviewer_index" "$status" >&2
+  fi
+
+  print_log_tail "$log_file"
+  return 1
+}
+
+run_codex_review_master() {
+  local query_change=$1
+  local query_patchset=$2
+  local commit_sha=$3
+  local output_file=$4
+  local schema_file
+  local prompt_file
+  local log_file
+  local status
+
+  shift 4
+
+  schema_file=$tmp_root/review-master.schema.json
+  prompt_file=$tmp_root/review-master.prompt.txt
+  log_file=$tmp_root/review-master.log
+
+  write_master_review_schema "$schema_file"
+  build_master_review_prompt "$query_change" "$query_patchset" "$commit_sha" "$@" >"$prompt_file"
+
+  printf '%s: starting master review aggregation\n' "$SCRIPT_NAME" >&2
+  if bwrap_ro_checkout --setenv GIT_OPTIONAL_LOCKS 0 -- "$runner" exec "${runner_args[@]}" --output-schema "$schema_file" -o "$output_file" - <"$prompt_file" >"$log_file" 2>&1; then
+    if [[ -s $output_file ]]; then
+      printf '%s: master review aggregation finished\n' "$SCRIPT_NAME" >&2
+      return 0
+    fi
+
+    printf '%s: master review aggregation produced no final output\n' "$SCRIPT_NAME" >&2
+  else
+    status=$?
+    printf '%s: master review aggregation failed with status %d\n' "$SCRIPT_NAME" "$status" >&2
+  fi
+
+  print_log_tail "$log_file"
+  return 1
+}
+
+run_codex_review_pipeline() {
+  local query_change=$1
+  local query_patchset=$2
+  local commit_sha
+  local reviewer_dir
+  local reviewer_index
+  local reviewer_output
+  local reviewer_log
+  local failed
+  local pid
+  local reviewer_outputs=()
+  local reviewer_pids=()
+
+  commit_sha=$(git_overlay rev-parse HEAD) || die "failed to resolve checked-out commit"
+  reviewer_dir=$tmp_root/reviewers
+  mkdir -p "$reviewer_dir" || die "failed to create reviewer output directory"
+
+  for reviewer_index in 1 2 3; do
+    reviewer_output=$reviewer_dir/reviewer-$reviewer_index.md
+    reviewer_log=$reviewer_dir/reviewer-$reviewer_index.log
+    reviewer_outputs+=("$reviewer_output")
+    run_codex_reviewer "$reviewer_index" "$query_change" "$query_patchset" "$commit_sha" "$reviewer_output" "$reviewer_log" &
+    reviewer_pids+=("$!")
+  done
+
+  failed=0
+  for pid in "${reviewer_pids[@]}"; do
+    if wait "$pid"; then
+      :
+    else
+      failed=1
+    fi
+  done
+
+  ((failed == 0)) || die "one or more reviewer codex exec review runs failed"
+
+  reset_review_checkout "$commit_sha"
+
+  review_master_output=$tmp_root/review-master.json
+  run_codex_review_master "$query_change" "$query_patchset" "$commit_sha" "$review_master_output" "${reviewer_outputs[@]}" || die "master codex exec failed"
+}
+
+parse_gerrit_ssh_remote() {
+  local remote_url=$1
+  local endpoint
+  local host
+  local port
+
+  gerrit_ssh_args=()
+
+  if [[ $remote_url == ssh://* ]]; then
+    endpoint=${remote_url#ssh://}
+    endpoint=${endpoint%%/*}
+    [[ -n $endpoint ]] || return 1
+
+    port=${endpoint##*:}
+    if [[ $port =~ ^[0-9]+$ && $endpoint == *:* ]]; then
+      host=${endpoint%:*}
+      [[ -n $host ]] || return 1
+      gerrit_ssh_args=(-p "$port" "$host")
+    else
+      gerrit_ssh_args=("$endpoint")
+    fi
+  elif [[ $remote_url == *://* ]]; then
+    return 1
+  elif [[ $remote_url =~ ^([^/@]+@)?[^/:]+:.+ ]]; then
+    endpoint=${remote_url%%:*}
+    [[ -n $endpoint ]] || return 1
+    gerrit_ssh_args=("$endpoint")
+  else
+    return 1
+  fi
+}
+
+normalize_review_input() {
+  local input_file=$1
+  local output_file=$2
+
+  jq '
+def clean_message:
+  if . == null then
+    ""
+  elif type == "string" then
+    gsub("^[[:space:]]+|[[:space:]]+$"; "")
+  else
+    tostring
+  end;
+
+def clean_line:
+  (tonumber? // null) as $line
+  | if $line == null or $line <= 0 then null else ($line | floor) end;
+
+def clean_side:
+  if . == "REVISION" or . == "PARENT" then . else null end;
+
+def clean_bool:
+  if type == "boolean" then
+    .
+  elif type == "string" then
+    ascii_downcase == "true"
+  elif type == "number" then
+    . != 0
+  else
+    true
+  end;
+
+def clean_label_value:
+  (tonumber? // null) as $value
+  | if $value == null then null else ($value | floor) end;
+
+def clean_labels:
+  if type == "object" then
+    with_entries(
+      select((.key | type) == "string" and (.key | length) > 0)
+      | .value = (.value | clean_label_value)
+      | select(.value != null)
+    )
+  else
+    {}
+  end;
+
+def clean_comment:
+  select(type == "object")
+  | (.message | clean_message) as $message
+  | select($message != "")
+  | (
+      {
+        message: $message,
+        unresolved: (.unresolved | clean_bool)
+      }
+      + (
+          if has("line") then
+            (.line | clean_line) as $line
+            | if $line == null then {} else {line: $line} end
+          else
+            {}
+          end
+        )
+      + (if (.range? | type) == "object" then {range: .range} else {} end)
+      + (
+          if has("side") then
+            (.side | clean_side) as $side
+            | if $side == null then {} else {side: $side} end
+          else
+            {}
+          end
+        )
+    );
+
+def clean_comment_list:
+  if type == "array" then
+    [.[] | clean_comment]
+  elif type == "object" then
+    [. | clean_comment]
+  else
+    []
+  end;
+
+def clean_flat_comment:
+  select(type == "object")
+  | (.path | clean_message) as $path
+  | select($path != "")
+  | (. | clean_comment) as $comment
+  | {path: $path, comment: $comment};
+
+def clean_flat_comment_list:
+  reduce (.[] | clean_flat_comment) as $entry (
+    {};
+    .[$entry.path] = ((.[$entry.path] // []) + [$entry.comment])
+  );
+
+. as $input
+| {
+    tag: "autogenerated:fuse-gerrit-codex",
+    omit_duplicate_comments: true,
+    message: (($input.message // "Codex review complete.") | clean_message),
+    labels: (
+      if (($input.labels // null) | type) == "object" then
+        (($input.labels // {}) | clean_labels)
+      else
+        (($input.vote // null) | clean_label_value) as $vote
+        | if $vote == null then {} else {"Code-Review": $vote} end
+      end
+    ),
+    comments: (
+      ($input.comments // {})
+      | if type == "array" then
+          clean_flat_comment_list
+        elif type == "object" then
+          with_entries(
+            select((.key | type) == "string" and (.key | length) > 0)
+            | .value = (.value | clean_comment_list)
+            | select((.value | length) > 0)
+          )
+        else
+          {}
+        end
+    )
+  }
+| if .message == "" and (.comments | length) == 0 and (.labels | length) == 0 then
+    error("review input must contain a message, label, or at least one comment")
+  elif (.labels | has("Code-Review") | not) then
+    error("review input must contain labels.Code-Review")
+  elif (.labels["Code-Review"] != -1 and .labels["Code-Review"] != 1) then
+    error("labels.Code-Review must be -1 or 1")
+  elif (.labels["Code-Review"] == -1 and (.comments | length) == 0) then
+    error("labels.Code-Review -1 requires at least one comment")
+  elif (.labels["Code-Review"] == 1 and (.comments | length) > 0) then
+    error("labels.Code-Review +1 requires no comments")
+  else
+    .
+  end
+' "$input_file" >"$output_file"
+}
+
+post_gerrit_review() {
+  local query_change=$1
+  local query_patchset=$2
+  local review_input=$3
+  local normalized_input
+  local remote_url
+
+  [[ -s $review_input ]] || die "review output not found: $review_input"
+
+  normalized_input=$tmp_root/review-input.json
+  normalize_review_input "$review_input" "$normalized_input" || die "invalid review output in $review_input"
+
+  remote_url=$(git_overlay remote get-url --push origin) || die "failed to read origin push remote URL"
+  parse_gerrit_ssh_remote "$remote_url" || die "origin push remote is not an SSH Gerrit URL; cannot post review"
+
+  ssh "${gerrit_ssh_args[@]}" gerrit review --json "$query_change,$query_patchset" <"$normalized_input" || die "failed to post Gerrit review"
+}
+
 if ((have_message == 1)); then
   run_git fetch origin master
   checkout_fetch_head
@@ -511,6 +952,7 @@ else
 
   if ((have_patchset == 1)); then
     target_ref=refs/changes/$change_suffix/$change/$patchset
+    selected_patchset=$patchset
   else
     ref_pattern=refs/changes/$change_suffix/$change/'*'
     remote_refs=$(git_overlay ls-remote origin "$ref_pattern") || die "git ls-remote failed"
@@ -529,6 +971,7 @@ else
     done <<< "$remote_refs"
 
     [[ -n $target_ref ]] || die "no numeric patchset refs found for change $change"
+    selected_patchset=$max_patchset
   fi
 
   run_git fetch origin "$target_ref"
@@ -549,8 +992,27 @@ bwrap_ro_git() {
     "$@"
 }
 
+bwrap_ro_checkout() {
+  bwrap \
+    --dev-bind / / \
+    --ro-bind "$overlay_repo" "$overlay_repo" \
+    --ro-bind "$overlay_repo" "$host_repo" \
+    --chdir "$host_repo" \
+    "$@"
+}
+
 if ! bwrap_ro_git -- true; then
   die "bwrap could not create a read-only .git bind mount"
+fi
+
+if ((have_review == 1)) && ! bwrap_ro_checkout -- true; then
+  die "bwrap could not create a read-only checkout bind mount"
+fi
+
+if ((have_review == 1)); then
+  run_codex_review_pipeline "$change" "$selected_patchset"
+  post_gerrit_review "$change" "$selected_patchset" "$review_master_output"
+  exit 0
 fi
 
 set +e
