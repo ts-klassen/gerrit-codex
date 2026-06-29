@@ -199,6 +199,7 @@ fix_prompt=
 review_master_output=
 selected_patchset=
 gerrit_ssh_args=()
+bwrap_extra_args=()
 
 cleanup() {
   local status=$?
@@ -692,7 +693,12 @@ run_codex_reviewer() {
   local commit_sha=$4
   local output_file=$5
   local log_file=$6
+  local -a bwrap_extra_args
+  local output_dir
   local status
+
+  output_dir=${output_file%/*}
+  bwrap_extra_args=(--bind "$output_dir" "$output_dir")
 
   printf '%s: starting reviewer %d/3\n' "$SCRIPT_NAME" "$reviewer_index" >&2
   if bwrap_ro_checkout --setenv GIT_OPTIONAL_LOCKS 0 -- "$runner" exec "${runner_args[@]}" review --commit "$commit_sha" --title "Gerrit change $query_change patch set $query_patchset" -o "$output_file" >"$log_file" 2>&1; then
@@ -719,13 +725,19 @@ run_codex_review_master() {
   local schema_file
   local prompt_file
   local log_file
+  local -a bwrap_extra_args
+  local master_dir
   local status
 
   shift 4
 
-  schema_file=$tmp_root/review-master.schema.json
-  prompt_file=$tmp_root/review-master.prompt.txt
-  log_file=$tmp_root/review-master.log
+  master_dir=$tmp_root/review-master
+  mkdir -p "$master_dir" || die "failed to create master review output directory"
+
+  schema_file=$master_dir/schema.json
+  prompt_file=$master_dir/prompt.txt
+  log_file=$master_dir/master.log
+  bwrap_extra_args=(--bind "$master_dir" "$master_dir")
 
   write_master_review_schema "$schema_file"
   build_master_review_prompt "$query_change" "$query_patchset" "$commit_sha" "$review_lang" "$@" >"$prompt_file"
@@ -785,7 +797,7 @@ run_codex_review_pipeline() {
 
   reset_review_checkout "$commit_sha"
 
-  review_master_output=$tmp_root/review-master.json
+  review_master_output=$tmp_root/review-master/output.json
   run_codex_review_master "$query_change" "$query_patchset" "$commit_sha" "$review_master_output" "${reviewer_outputs[@]}" || die "master codex exec failed"
 }
 
@@ -1022,6 +1034,10 @@ fi
 bwrap_ro_git() {
   bwrap \
     --dev-bind / / \
+    --perms 1777 \
+    --tmpfs /tmp \
+    --setenv TMPDIR /tmp \
+    "${bwrap_extra_args[@]}" \
     --bind "$overlay_repo" "$host_repo" \
     --ro-bind "$overlay_repo/.git" "$host_repo/.git" \
     --chdir "$host_repo" \
@@ -1031,6 +1047,10 @@ bwrap_ro_git() {
 bwrap_ro_checkout() {
   bwrap \
     --dev-bind / / \
+    --perms 1777 \
+    --tmpfs /tmp \
+    --setenv TMPDIR /tmp \
+    "${bwrap_extra_args[@]}" \
     --ro-bind "$overlay_repo" "$overlay_repo" \
     --ro-bind "$overlay_repo" "$host_repo" \
     --chdir "$host_repo" \
